@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08 - three-part versions stamp, and the drift rules can fire in the pipeline
+
 ### Added
 
 - **`SpfxPreviousSppkg`: the pipeline can now compare against the deployed release** ([#15](https://github.com/tamp-build/tamp-spfx/issues/15)). `SppkgPolicy` has six rules that need the previous release — SPFX020 (version not increased), SPFX021 (new API permission), SPFX022 (newly tenant-wide), SPFX023 (new external script), SPFX024 (component removed), SPFX025 (component added) — but `SpfxPublish` evaluated with no previous release and had no seam to supply one, so in the pipeline those rules could never fire. Set `protected override AbsolutePath? SpfxPreviousSppkg` to the deployed `.sppkg`; when the file exists it is inspected and passed as `previous`. When it is set but missing, the run says so and carries on without the comparison rather than failing, because a first release has no previous package. Default null, so existing builds evaluate exactly as before.
