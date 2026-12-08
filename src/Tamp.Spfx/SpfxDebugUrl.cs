@@ -33,7 +33,7 @@ namespace Tamp.Spfx;
 public static class SpfxDebugUrl
 {
     private const string Placeholder = "{tenantdomain}";
-    private static readonly Regex PlaceholderPattern = new(Regex.Escape(Placeholder), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex PlaceholderPattern = new(Regex.Escape(Placeholder), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     private static readonly JsonSerializerOptions JsonStringify = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 

@@ -13,7 +13,7 @@ public readonly record struct SpfxSolutionVersion(int Major, int Minor, int Buil
 {
     private static readonly Regex SemVer = new(
         @"^v?(?<maj>0|[1-9]\d*)\.(?<min>0|[1-9]\d*)\.(?<pat>0|[1-9]\d*)(?:-(?<pre>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$",
-        RegexOptions.CultureInvariant);
+        RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     /// <summary>Parse <c>a.b.c.d</c>. Anything else (three parts, signs, whitespace, overflow) is rejected.</summary>
     public static SpfxSolutionVersion Parse(string value) =>
