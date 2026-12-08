@@ -10,7 +10,7 @@
 dotnet add package Tamp.Spfx
 ```
 
-Multi-targets net8 / net9 / net10. Builds on [`Tamp.Heft.V1`](https://github.com/tamp-build/tamp-heft). Verified against SPFx **1.24.0** (`@microsoft/spfx-web-build-rig` 1.24.0, Heft 1.3.2). The new `@microsoft/spfx-cli` scaffolder is deliberately *not* wrapped here; it gets its own satellite.
+Multi-targets `net10.0` and `net11.0`. Builds on [`Tamp.Heft.V1`](https://github.com/tamp-build/tamp-heft). Verified against SPFx **1.24.0** (`@microsoft/spfx-web-build-rig` 1.24.0, Heft 1.3.2). The new `@microsoft/spfx-cli` scaffolder is deliberately *not* wrapped here; it gets its own satellite.
 
 ## A machine-controlled pipeline
 
@@ -172,7 +172,7 @@ The rules and their severities under the default `SppkgPolicy`. *Allowed* entrie
 | SPFX013 | Script loaded from a host not in `AllowedScriptHosts` (`*.contoso.com` wildcards), or over plain http | error |
 | SPFX014 | Extension that runs on every site when deployed tenant-wide | warning (`TenantWideExtensionSeverity`) |
 
-Pass the previous release's inspection to `Evaluate` to also compare against what is deployed:
+Pass the previous release's inspection to `Evaluate` to also compare against what is deployed (in `SpfxPipelineBuild`, set `SpfxPreviousSppkg`):
 
 | Rule | Checks | Default |
 |---|---|---|
@@ -217,16 +217,32 @@ class Build : SpfxPipelineBuild
     protected override string SpfxWebDirectory => RootDirectory / "web";
 
     // Seams worth filling. All optional.
-    [Parameter] readonly string? Version;
+    [Parameter] readonly string? Version;                 // 1.4.2 (a tag, GitVersion) or 1.4.2.7
+    [Parameter] readonly int BuildNumber;                 // monotonically increasing, e.g. the CI run number
     protected override string? SpfxSolutionVersionSource => Version;
+    protected override int SpfxSolutionVersionRevision => BuildNumber;
     protected override bool SpfxRequireSupportedNode => true;
     protected override SppkgPolicy? SpfxDeployPolicy => new()
     {
         AllowedPermissions = [new("Microsoft Graph", "Sites.Read.All")],
         AllowTenantWideDeployment = false,
     };
+    // The .sppkg currently deployed, so the drift rules (SPFX020-025) run too.
+    protected override AbsolutePath? SpfxPreviousSppkg => RootDirectory / "deployed" / "solution.sppkg";
 }
 ```
+
+**The version source takes either form.** A four-part solution version (`1.4.2.7`) is stamped as-is. A
+semantic version (`1.4.2`, `v1.4.2-rc.1+sha`), which is what a build's version usually is, is mapped
+to `1.4.2.<SpfxSolutionVersionRevision>`; the revision defaults to 0 and is ignored for a four-part
+source. Anything else fails `SpfxStamp` with a message naming both forms.
+
+**`SpfxPreviousSppkg` is the deployed release.** When it is set and the file exists, `SpfxPublish`
+inspects it and evaluates the policy against it, so the drift rules — SPFX020 (version not increased)
+through SPFX025 (component added) — fire inside the pipeline. Without it they cannot. When it is set
+but the file is missing, the run logs that and carries on without the comparison: a first release has
+no previous package. Fetching it (from the app catalog, a release asset, an artifact store) is up to
+the build.
 
 ```bash
 tamp SpfxAll     # preflight -> collect -> publish -> enforce
