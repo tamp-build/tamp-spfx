@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+### Added
+
+- **`SpfxPreviousSppkg`: the pipeline can now compare against the deployed release** ([#15](https://github.com/tamp-build/tamp-spfx/issues/15)). `SppkgPolicy` has six rules that need the previous release — SPFX020 (version not increased), SPFX021 (new API permission), SPFX022 (newly tenant-wide), SPFX023 (new external script), SPFX024 (component removed), SPFX025 (component added) — but `SpfxPublish` evaluated with no previous release and had no seam to supply one, so in the pipeline those rules could never fire. Set `protected override AbsolutePath? SpfxPreviousSppkg` to the deployed `.sppkg`; when the file exists it is inspected and passed as `previous`. When it is set but missing, the run says so and carries on without the comparison rather than failing, because a first release has no previous package. Default null, so existing builds evaluate exactly as before.
+
+- **`SpfxSolutionVersionRevision`**, the revision a three-part `SpfxSolutionVersionSource` is stamped with (default 0). See the fix below.
+
+### Fixed
+
+- **The README's `SpfxSolutionVersionSource => Version` example threw on the first run** ([#14](https://github.com/tamp-build/tamp-spfx/issues/14)). `SpfxStamp` passed the source to `SpfxSolutionVersion.Parse`, which accepts only four-part versions, while a build's version (a tag, GitVersion, `--version 1.4.2`) is a three-part semantic version — so copying the example gave `FormatException: '1.4.2' is not a SharePoint solution version`. `SpfxStamp` now takes either: a four-part value is stamped as-is, and a semantic version is mapped with `SpfxSolutionVersion.FromSemVer` to `a.b.c.<SpfxSolutionVersionRevision>`. Anything that is neither still fails, with a message naming both accepted forms.
+
+- **The README said the package multi-targets net8 / net9 / net10**; it has targeted `net10.0` and `net11.0` since 0.5.0, so an adopter on net8 or net9 would read that they were supported and get a restore failure ([#16](https://github.com/tamp-build/tamp-spfx/issues/16)).
+
 ## [0.5.0] - 2026-11-20 - .NET 11 in, .NET 8 and .NET 9 out
 
 ### Changed

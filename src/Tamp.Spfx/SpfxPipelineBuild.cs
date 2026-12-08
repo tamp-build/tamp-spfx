@@ -30,7 +30,8 @@ namespace Tamp.Spfx;
 /// <para>
 /// Every target is <see langword="virtual"/>. The seams meant to be filled are
 /// <see cref="SpfxWebDirectory"/> (required), <see cref="SpfxSolutionVersionSource"/>,
-/// <see cref="SpfxDeployPolicy"/>, <see cref="SpfxProductionPackage"/> and
+/// <see cref="SpfxSolutionVersionRevision"/>, <see cref="SpfxDeployPolicy"/>,
+/// <see cref="SpfxPreviousSppkg"/>, <see cref="SpfxProductionPackage"/> and
 /// <see cref="SpfxRequireSupportedNode"/>.
 /// </para>
 /// </remarks>
@@ -52,7 +53,26 @@ public abstract class SpfxPipelineBuild : TampBuild
     /// Default null: a version source is a per-project decision (a parameter, a git describe, a CI
     /// build number), and silently inventing one would make the shipped version a surprise.
     /// </summary>
+    /// <remarks>
+    /// Either form is accepted. A four-part SharePoint solution version (<c>1.4.2.7</c>) is stamped
+    /// as-is. A semantic version (<c>1.4.2</c>, <c>v1.4.2-rc.1+sha</c>) — which is what a build's
+    /// version parameter, a tag or GitVersion produces — is mapped with
+    /// <see cref="SpfxSolutionVersion.FromSemVer"/> to <c>1.4.2.&lt;revision&gt;</c>, taking the revision
+    /// from <see cref="SpfxSolutionVersionRevision"/>. Anything else fails the stamp and names both
+    /// accepted forms (#14).
+    /// </remarks>
     protected virtual string? SpfxSolutionVersionSource => null;
+
+    /// <summary>
+    /// The fourth part of the solution version when <see cref="SpfxSolutionVersionSource"/> is a
+    /// three-part semantic version. Default 0. Ignored when the source is already four-part.
+    /// </summary>
+    /// <remarks>
+    /// SharePoint drops pre-release and build metadata, so two pre-releases of the same core version
+    /// only order correctly if this increases between them — a CI run number or a commit count is the
+    /// usual choice. Must be non-negative.
+    /// </remarks>
+    protected virtual int SpfxSolutionVersionRevision => 0;
 
     /// <summary>Package with <c>--production</c>. Default true — a release package is the default intent.</summary>
     protected virtual bool SpfxProductionPackage => true;
@@ -62,6 +82,22 @@ public abstract class SpfxPipelineBuild : TampBuild
     /// adopter, exactly as it does in core's security pipeline.
     /// </summary>
     protected virtual SppkgPolicy? SpfxDeployPolicy => null;
+
+    /// <summary>
+    /// The <c>.sppkg</c> of the release currently deployed, or null for none. Default null.
+    /// </summary>
+    /// <remarks>
+    /// When set and the file exists, <see cref="SpfxPublish"/> inspects it and evaluates the policy
+    /// against it, which is what enables the drift rules — SPFX020 (version not increased) through
+    /// SPFX025 (component added). Without it those six rules cannot fire (#15).
+    /// <para>
+    /// When it is set but the file is missing, that is logged and the comparison is skipped rather
+    /// than failing the build: a first release has no previous package, and a pipeline that fetches
+    /// the deployed one (from an app catalog, a release asset, an artifact store) may legitimately
+    /// find nothing.
+    /// </para>
+    /// </remarks>
+    protected virtual AbsolutePath? SpfxPreviousSppkg => null;
 
     /// <summary>
     /// Fail <see cref="SpfxPreflight"/> when the running Node major is not one the project's SPFx
@@ -231,10 +267,30 @@ public abstract class SpfxPipelineBuild : TampBuild
                 return;
             }
 
-            var solutionVersion = SpfxSolutionVersion.Parse(version);
+            var solutionVersion = ResolveSolutionVersion(version, SpfxSolutionVersionRevision);
             PackageSolutionEditor.SetVersion(Project.PackageSolutionPath, solutionVersion);
             Console.WriteLine($"[spfx] stamped solution version {solutionVersion} into {Project.PackageSolutionPath}");
         });
+
+    /// <summary>
+    /// Turn a version source into a solution version: four-part as-is, a semantic version mapped
+    /// with <paramref name="revision"/>, anything else a <see cref="FormatException"/> that names both
+    /// accepted forms.
+    /// </summary>
+    internal static SpfxSolutionVersion ResolveSolutionVersion(string source, int revision)
+    {
+        if (SpfxSolutionVersion.TryParse(source, out var fourPart)) return fourPart;
+        try
+        {
+            return SpfxSolutionVersion.FromSemVer(source, revision);
+        }
+        catch (FormatException ex)
+        {
+            throw new FormatException(
+                $"SpfxSolutionVersionSource '{source}' is neither a SharePoint solution version (four integers, "
+                + "e.g. 1.4.2.0) nor a semantic version (major.minor.patch[-pre][+meta], e.g. 1.4.2).", ex);
+        }
+    }
 
     /// <summary>Build and test through the rig.</summary>
     protected virtual Target SpfxTest => _ => _
@@ -292,13 +348,41 @@ public abstract class SpfxPipelineBuild : TampBuild
             // SppkgPolicy still yields an inspection-describing SARIF. Whether any finding fails the
             // build is SpfxGate's decision, which is the whole point of the split.
             var inspection = SppkgInspector.Inspect(sppkg);
-            _policyResult = (SpfxDeployPolicy ?? new SppkgPolicy()).Evaluate(inspection);
+            var previous = SpfxInspectPreviousSppkg();
+            _policyResult = (SpfxDeployPolicy ?? new SppkgPolicy()).Evaluate(inspection, previous);
 
             SppkgSarif.WriteSarif(_policyResult, SpfxSppkgSarifFile.Value);
             Console.WriteLine(
                 $"[spfx] inspected {Path.GetFileName(sppkg)}: {inspection.Components.Count} component(s), "
                 + $"{_policyResult.Findings.Count} finding(s) -> {SpfxSppkgSarifFile.Value}");
         });
+
+    /// <summary>
+    /// Inspect <see cref="SpfxPreviousSppkg"/>, or return null — with the reason logged — when none
+    /// is configured or the file is not there.
+    /// </summary>
+    private SppkgInspection? SpfxInspectPreviousSppkg()
+    {
+        if (SpfxPreviousSppkg is not { } previousPath)
+        {
+            Console.WriteLine("[spfx] no SpfxPreviousSppkg — the drift rules (SPFX020-025) are not evaluated.");
+            return null;
+        }
+
+        if (!File.Exists(previousPath.Value))
+        {
+            // Not a throw: a first release has no previous package. Said plainly, because a silent
+            // skip would look exactly like "nothing drifted".
+            Console.WriteLine(
+                $"[spfx] SpfxPreviousSppkg is set but there is no file at {previousPath.Value} — the drift rules "
+                + "(SPFX020-025) are not evaluated for this run.");
+            return null;
+        }
+
+        var previous = SppkgInspector.Inspect(previousPath.Value);
+        Console.WriteLine($"[spfx] comparing against the deployed release {Path.GetFileName(previousPath.Value)} (version {previous.App.Version ?? "unknown"}).");
+        return previous;
+    }
 
     /// <summary>The evaluated policy result, produced in publish and judged in enforce.</summary>
     private SppkgPolicyResult? _policyResult;

@@ -1,4 +1,5 @@
 using Tamp;
+using Tamp.Sarif;
 using Tamp.Spfx;
 using Xunit;
 
@@ -20,17 +21,36 @@ public class SpfxPipelineBuildTests
         private readonly string _web;
         private readonly SppkgPolicy? _policy;
         private readonly bool _requireNode;
+        private readonly string? _versionSource;
+        private readonly int? _revision;
+        private readonly AbsolutePath? _previousSppkg;
+        private readonly AbsolutePath? _artifactsDir;
 
-        public TestBuild(string web = "web", SppkgPolicy? policy = null, bool requireNode = false)
+        public TestBuild(
+            string web = "web",
+            SppkgPolicy? policy = null,
+            bool requireNode = false,
+            string? versionSource = null,
+            int? revision = null,
+            AbsolutePath? previousSppkg = null,
+            AbsolutePath? artifactsDir = null)
         {
             _web = web;
             _policy = policy;
             _requireNode = requireNode;
+            _versionSource = versionSource;
+            _revision = revision;
+            _previousSppkg = previousSppkg;
+            _artifactsDir = artifactsDir;
         }
 
         protected override string SpfxWebDirectory => _web;
         protected override SppkgPolicy? SpfxDeployPolicy => _policy;
         protected override bool SpfxRequireSupportedNode => _requireNode;
+        protected override string? SpfxSolutionVersionSource => _versionSource;
+        protected override int SpfxSolutionVersionRevision => _revision ?? base.SpfxSolutionVersionRevision;
+        protected override AbsolutePath? SpfxPreviousSppkg => _previousSppkg;
+        protected override AbsolutePath SpfxArtifactsDir => _artifactsDir ?? base.SpfxArtifactsDir;
 
         public Target T_Preflight => SpfxPreflight;
         public Target T_Restore => SpfxRestore;
@@ -46,6 +66,8 @@ public class SpfxPipelineBuildTests
         public bool ProductionPackage => SpfxProductionPackage;
         public bool RequireSupportedNode => SpfxRequireSupportedNode;
         public string? VersionSource => SpfxSolutionVersionSource;
+        public int VersionRevision => SpfxSolutionVersionRevision;
+        public AbsolutePath? PreviousSppkg => SpfxPreviousSppkg;
         public SppkgPolicy? Policy => SpfxDeployPolicy;
         public SpfxNodeSupport NodeCompatibility => SpfxNodeCompatibility;
         public AbsolutePath SarifFile => SpfxSppkgSarifFile;
@@ -143,6 +165,8 @@ public class SpfxPipelineBuildTests
 
         Assert.Null(build.Policy);
         Assert.Null(build.VersionSource);
+        Assert.Null(build.PreviousSppkg);
+        Assert.Equal(0, build.VersionRevision);
     }
 
     [Fact]
@@ -174,4 +198,161 @@ public class SpfxPipelineBuildTests
     [Fact]
     public void The_Sarif_Lands_Under_The_Artifacts_Directory()
         => Assert.EndsWith(Path.Combine("artifacts", "spfx", "sppkg.sarif"), new TestBuild().SarifFile.Value, StringComparison.Ordinal);
+
+    // ─── #14: the version source accepts what a build actually has ───────
+
+    private static string StampedVersion(string versionSource, int? revision = null)
+    {
+        using var project = Fixture.CopyProject();
+        var build = new TestBuild(project.Path, versionSource: versionSource, revision: revision);
+
+        Materialize(build.T_Stamp).RunExecutes();
+
+        return SpfxProject.Load(project.Path).Solution.Version!;
+    }
+
+    [Fact]
+    public void A_Semantic_Version_Source_Is_Stamped_With_Revision_Zero_By_Default()
+    {
+        // The README's example: a [Parameter] Version from a tag or GitVersion is three-part, and
+        // used to throw FormatException on the first run.
+        Assert.Equal("1.4.2.0", StampedVersion("1.4.2"));
+    }
+
+    [Fact]
+    public void A_Semantic_Version_Source_Takes_Its_Revision_From_The_Seam()
+    {
+        Assert.Equal("1.4.2.17", StampedVersion("1.4.2", revision: 17));
+
+        // Pre-release and build metadata have nowhere to go in a solution version; the revision is
+        // what keeps two pre-releases of the same core version in order.
+        Assert.Equal("2.0.0.5", StampedVersion("v2.0.0-rc.1+abc123", revision: 5));
+    }
+
+    [Fact]
+    public void A_Four_Part_Version_Source_Is_Stamped_As_Is()
+    {
+        // Already a solution version: the revision seam does not touch it.
+        Assert.Equal("3.1.4.15", StampedVersion("3.1.4.15", revision: 99));
+    }
+
+    [Theory]
+    [InlineData("1.4")]
+    [InlineData("1.4.2.0.1")]
+    [InlineData("latest")]
+    [InlineData("1.4.x")]
+    public void A_Version_Source_That_Is_Neither_Form_Fails_And_Names_Both(string source)
+    {
+        var ex = Assert.Throws<FormatException>(() => StampedVersion(source));
+
+        Assert.Contains($"'{source}'", ex.Message);
+        Assert.Contains("SharePoint solution version", ex.Message);
+        Assert.Contains("semantic version", ex.Message);
+    }
+
+    [Fact]
+    public void No_Version_Source_Leaves_The_Committed_Version()
+    {
+        using var project = Fixture.CopyProject();
+
+        Materialize(new TestBuild(project.Path).T_Stamp).RunExecutes();
+
+        Assert.Equal("1.2.3.4", SpfxProject.Load(project.Path).Solution.Version);
+    }
+
+    // ─── #15: the drift rules need the deployed release ──────────────────
+
+    /// <summary>
+    /// A copy of the probe project with the probe <c>.sppkg</c> where packaging would have written it,
+    /// so <see cref="SpfxPipelineBuild.SpfxPublish"/> runs without Node or Heft.
+    /// </summary>
+    private static TempDir PackagedProject()
+    {
+        var project = Fixture.CopyProject();
+        var sppkg = SpfxProject.Load(project.Path).Outputs.Sppkg;
+        Directory.CreateDirectory(Path.GetDirectoryName(sppkg)!);
+        File.Copy(Fixture.Sppkg, sppkg);
+        return project;
+    }
+
+    /// <summary>A deployed release that requested no API permissions, at a lower version than the probe.</summary>
+    private static string WritePreviousSppkg(TempDir dir)
+    {
+        var path = dir.File("previous.sppkg");
+        using var zip = Fixture.Zip(("AppManifest.xml", Fixture.AppManifest(version: "1.0.0.0", skipFeatureDeployment: true)));
+        File.WriteAllBytes(path, zip.ToArray());
+        return path;
+    }
+
+    private static List<string> PublishedRuleIds(TestBuild build, AbsolutePath artifacts)
+    {
+        Materialize(build.T_Publish).RunExecutes();
+        var sarif = SarifReader.Parse(File.ReadAllText((artifacts / "sppkg.sarif").Value));
+        return sarif.Runs[0].Results!.Select(r => r.RuleId!).ToList();
+    }
+
+    [Fact]
+    public void With_A_Previous_Package_A_New_Permission_Is_Reported()
+    {
+        using var project = PackagedProject();
+        var previous = WritePreviousSppkg(project);
+        var artifacts = AbsolutePath.Create(project.File("artifacts"));
+
+        var rules = PublishedRuleIds(new TestBuild(project.Path, previousSppkg: AbsolutePath.Create(previous), artifactsDir: artifacts), artifacts);
+
+        // The probe requests Microsoft Graph and Contoso API; the deployed release requested neither.
+        Assert.Equal(2, rules.Count(r => r == SppkgRules.NewPermission));
+        Assert.DoesNotContain(SppkgRules.VersionNotIncreased, rules);   // 1.2.3.4 > 1.0.0.0
+    }
+
+    [Fact]
+    public void With_A_Previous_Package_The_Gate_Can_Fail_On_Drift()
+    {
+        // The point of supplying it: a policy that requires a human for new permissions now has
+        // something to compare against, inside the pipeline rather than only by hand.
+        using var project = PackagedProject();
+        var previous = WritePreviousSppkg(project);
+        var policy = new SppkgPolicy
+        {
+            AllowAnyPermission = true,
+            AllowCustomScript = true,
+            AllowedScriptHosts = ["code.jquery.com"],
+            NewPermissionSeverity = SppkgSeverity.Error,
+        };
+        var build = new TestBuild(project.Path, policy: policy,
+            previousSppkg: AbsolutePath.Create(previous), artifactsDir: AbsolutePath.Create(project.File("artifacts")));
+
+        Materialize(build.T_Publish).RunExecutes();
+        var ex = Assert.Throws<SppkgPolicyException>(() => Materialize(build.T_Gate).RunExecutes());
+
+        Assert.Equal([SppkgRules.NewPermission, SppkgRules.NewPermission], ex.Result.Errors.Select(f => f.RuleId));
+    }
+
+    [Fact]
+    public void Without_A_Previous_Package_No_Drift_Rule_Fires()
+    {
+        using var project = PackagedProject();
+        var artifacts = AbsolutePath.Create(project.File("artifacts"));
+
+        var rules = PublishedRuleIds(new TestBuild(project.Path, artifactsDir: artifacts), artifacts);
+
+        // Unchanged behaviour: the same findings as evaluating the probe on its own.
+        Assert.Equal(
+            new SppkgPolicy().Evaluate(SppkgInspector.Inspect(Fixture.Sppkg)).Findings.Select(f => f.RuleId).OrderBy(x => x, StringComparer.Ordinal),
+            rules.OrderBy(x => x, StringComparer.Ordinal));
+        Assert.DoesNotContain(rules, r => r.StartsWith("SPFX02", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_Configured_But_Missing_Previous_Package_Is_Not_A_Failure()
+    {
+        // A first release has no previous package. The run carries on without the comparison.
+        using var project = PackagedProject();
+        var artifacts = AbsolutePath.Create(project.File("artifacts"));
+        var missing = AbsolutePath.Create(project.File("not-deployed-yet.sppkg"));
+
+        var rules = PublishedRuleIds(new TestBuild(project.Path, previousSppkg: missing, artifactsDir: artifacts), artifacts);
+
+        Assert.DoesNotContain(rules, r => r.StartsWith("SPFX02", StringComparison.Ordinal));
+    }
 }
