@@ -205,7 +205,10 @@ public abstract class SpfxPipelineBuild : TampBuild
     {
         try
         {
-            var start = new System.Diagnostics.ProcessStartInfo("node")
+            // Launch the absolute path Tamp's own PATH walk resolves, not a bare "node" the OS looks up again.
+            var node = Tool.TryFromPath("node");
+            if (node is null) return null;
+            var start = new System.Diagnostics.ProcessStartInfo(node.Executable.Value)
             {
                 Arguments = "--version",
                 RedirectStandardOutput = true,
