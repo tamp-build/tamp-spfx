@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-08 - regex match timeouts, and node launched by its absolute path
+
+### Security
+
+- **Every regular expression has a match timeout** (code-scanning #2, #4). `SpfxSolutionVersion` and `SpfxDebugUrl` now match with a 1-second timeout, so a pathological input ends in a `RegexMatchTimeoutException` instead of unbounded backtracking (Sonar S6444).
+
+- **The Node version check launches `node` by its absolute path** (code-scanning #3). `SpfxResolveNodeVersion` started a bare `node`, which the OS looks up again at launch; it now starts the file Tamp's own PATH walk (`Tool.TryFromPath`) resolved, and returns null — "nothing was checked" — when there is no `node` on PATH (Sonar S4036).
+
+### Changed
+
+- Built against Tamp 1.21.1 (was 1.21.0) and Microsoft.SourceLink.GitHub 11.0.101.
+
 ## [0.6.0] - 2026-12-08 - three-part versions stamp, and the drift rules can fire in the pipeline
 
 ### Added
