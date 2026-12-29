@@ -232,6 +232,10 @@ class Build : SpfxPipelineBuild
 }
 ```
 
+**The restore is `npm ci`** in `SpfxWebDirectory`, which installs exactly what the lock file says. It runs
+the npm found on `PATH`, on Windows as well, and fails with a message that says so when there is none.
+Override `SpfxRestorePlan()` for another package manager or a workspace-aware install.
+
 **The version source takes either form.** A four-part solution version (`1.4.2.7`) is stamped as-is. A
 semantic version (`1.4.2`, `v1.4.2-rc.1+sha`), which is what a build's version usually is, is mapped
 to `1.4.2.<SpfxSolutionVersionRevision>`; the revision defaults to 0 and is ignored for a four-part

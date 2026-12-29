@@ -181,14 +181,91 @@ public class SpfxPipelineBuildTests
     public void Packaging_Is_Production_By_Default()
         => Assert.True(new TestBuild().ProductionPackage);
 
-    [Fact]
+    // ─── #29: the restore starts an npm that exists ───────────────────────
+
+    /// <summary>A PATH lookup that answers from a fixed list and finds nothing else.</summary>
+    private static Func<string, string?> Lookup(params (string Name, string Path)[] files)
+        => name => files.Where(f => f.Name == name).Select(f => f.Path).FirstOrDefault();
+
+    [NpmFact]
     public void The_Restore_Plan_Is_Npm_Ci_In_The_Web_Directory()
     {
         var plan = new TestBuild("my-web").RestorePlan();
 
-        Assert.Equal("npm", plan.Executable);
+        // An absolute path to a file that is there: core starts it as it stands, with no lookup.
+        Assert.True(Path.IsPathFullyQualified(plan.Executable), plan.Executable);
+        Assert.True(File.Exists(plan.Executable), plan.Executable);
+        Assert.Equal("npm", Path.GetFileNameWithoutExtension(plan.Executable), ignoreCase: true);
+        if (OperatingSystem.IsWindows())
+            Assert.Contains(Path.GetExtension(plan.Executable).ToLowerInvariant(), new[] { ".cmd", ".exe", ".bat" });
+
         Assert.Equal(["ci"], plan.Arguments);
         Assert.Equal("my-web", plan.WorkingDirectory);
+    }
+
+    [Theory]
+    [InlineData(@"C:\node\npm.cmd")]
+    [InlineData(@"C:\node\npm.CMD")]
+    [InlineData(@"C:\Program Files\Volta\npm.exe")]
+    public void On_Windows_The_Npm_Found_On_Path_Is_Used(string npm)
+        => Assert.Equal(npm, SpfxPipelineBuild.ResolveNpm(Lookup(("npm", npm)), isWindows: true));
+
+    [Theory]
+    [InlineData(@"C:\scripts\npm")]
+    [InlineData(@"C:\scripts\npm.ps1")]
+    public void On_Windows_A_Script_That_Cannot_Be_Started_Is_Passed_Over(string script)
+    {
+        Assert.Equal(@"C:\node\npm.cmd", SpfxPipelineBuild.ResolveNpm(
+            Lookup(("npm", script), ("npm.cmd", @"C:\node\npm.cmd")), isWindows: true));
+        Assert.Equal(@"C:\volta\npm.exe", SpfxPipelineBuild.ResolveNpm(
+            Lookup(("npm", script), ("npm.exe", @"C:\volta\npm.exe")), isWindows: true));
+
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => SpfxPipelineBuild.ResolveNpm(Lookup(("npm", script)), isWindows: true));
+        Assert.Contains("npm was not found on PATH", ex.Message);
+    }
+
+    [Fact]
+    public void Elsewhere_The_Extensionless_Npm_Is_Used()
+        => Assert.Equal("/usr/local/bin/npm",
+            SpfxPipelineBuild.ResolveNpm(Lookup(("npm", "/usr/local/bin/npm")), isWindows: false));
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_Missing_Npm_Is_Named_With_The_Method_To_Override(bool isWindows)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() => SpfxPipelineBuild.ResolveNpm(Lookup(), isWindows));
+
+        Assert.Contains("npm was not found on PATH", ex.Message);
+        Assert.Contains("SpfxRestorePlan()", ex.Message);
+    }
+
+    /// <summary>
+    /// The default restore stage, started the way core's executor starts it, on a project with no
+    /// dependencies: nothing is downloaded, and no SPFx package is involved.
+    /// </summary>
+    [NpmFact]
+    public async Task The_Default_Restore_Stage_Runs_Npm_Ci()
+    {
+        using var project = new TempDir();
+        File.WriteAllText(project.File("package.json"),
+            """{ "name": "throwaway", "version": "1.0.0", "private": true }""");
+        File.WriteAllText(project.File("package-lock.json"),
+            """{ "name": "throwaway", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": { "": { "name": "throwaway", "version": "1.0.0" } } }""");
+        // `npm ci` starts by removing an existing node_modules, so this file shows whether it ran.
+        Directory.CreateDirectory(project.File("node_modules/leftover"));
+        File.WriteAllText(project.File("node_modules/leftover/index.js"), "");
+
+        var plan = Assert.Single(Materialize(new TestBuild(project.Path).T_Restore).RunExecutes());
+        var output = TextWriter.Synchronized(new StringWriter());
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        // The limit is a hang guard only.
+        var exit = await Task.Run(() => ProcessRunner.Execute(plan, output, output)).WaitAsync(TimeSpan.FromSeconds(180));
+
+        var report = $"{plan.Executable} ci: exit {exit} after {elapsed.Elapsed}, output:{Environment.NewLine}{output}";
+        Assert.True(exit == 0, report);
+        Assert.False(File.Exists(project.File("node_modules/leftover/index.js")), report);
     }
 
     [Fact]
