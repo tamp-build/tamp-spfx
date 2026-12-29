@@ -246,13 +246,42 @@ public abstract class SpfxPipelineBuild : TampBuild
     /// Heft, not npm, and taking a dependency on another wrapper for one command would be a poor
     /// trade. Override to use <c>Tamp.Npm</c>'s <c>Npm.Ci(...)</c>, pnpm, or a workspace-aware
     /// install — the point of the pipeline is the ordering, not this command.
+    /// <para>
+    /// The plan's executable is the absolute path of the npm found on <c>PATH</c>, because Tamp.Core starts a
+    /// plan without a shell and Windows does not find <c>npm.cmd</c> from the bare name <c>npm</c> (#29). The
+    /// lookup happens when this method is called, which for the pipeline is when <see cref="SpfxRestore"/>
+    /// runs (or is printed by a dry run); a build that overrides this method never does it.
+    /// </para>
     /// </remarks>
+    /// <exception cref="InvalidOperationException">There is no npm on <c>PATH</c> that can be started.</exception>
     protected virtual CommandPlan SpfxRestorePlan() => new()
     {
-        Executable = "npm",
+        Executable = ResolveNpm(name => Tool.TryFromPath(name)?.Executable.Value, OperatingSystem.IsWindows()),
         Arguments = ["ci"],
         WorkingDirectory = SpfxWebDirectory,
     };
+
+    /// <summary>The npm to start, given core's PATH lookup; throws when there is none that can be started.</summary>
+    /// <remarks>
+    /// On Windows that lookup can also answer with <c>npm.ps1</c> or the extension-less shell script, when a
+    /// directory holding only those comes first on <c>PATH</c>. Neither can be started without a shell, so the
+    /// lookup is repeated with the full file names, which passes over such a directory.
+    /// </remarks>
+    internal static string ResolveNpm(Func<string, string?> findOnPath, bool isWindows)
+    {
+        var found = findOnPath("npm");
+        if (isWindows && !StartsOnWindows(found))
+            found = new[] { "npm.cmd", "npm.exe" }.Select(findOnPath).FirstOrDefault(StartsOnWindows);
+
+        return found ?? throw new InvalidOperationException(
+            $"npm was not found on PATH{(isWindows ? " (looked for npm.cmd and npm.exe)" : "")}, so the project's dependencies "
+            + $"cannot be installed. Install Node.js, which includes npm, and make sure its directory is on PATH, or override "
+            + $"{nameof(SpfxRestorePlan)}() to install them another way.");
+    }
+
+    /// <summary>Whether Windows can start <paramref name="path"/> without a shell, going by its extension.</summary>
+    private static bool StartsOnWindows(string? path) =>
+        path is not null && Path.GetExtension(path).ToLowerInvariant() is ".cmd" or ".exe" or ".bat";
 
     /// <summary>
     /// Stamp <see cref="SpfxSolutionVersionSource"/> into <c>package-solution.json</c>. A no-op when

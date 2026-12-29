@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-28 - the pipeline's npm restore starts on Windows
+
+### Fixed
+
+- **`SpfxPipelineBuild`'s default restore could not start on Windows** ([#29](https://github.com/tamp-build/tamp-spfx/issues/29)). `SpfxRestorePlan()` named its executable `npm`. Tamp.Core starts a plan without a shell, and Windows does not find `npm.cmd` from that name, so `SpfxRestore` ended in `Win32Exception: ... The system cannot find the file specified` before anything was installed. `SpfxTest`, `SpfxPackage` and `SpfxGate` still run after a failure, so each added an error of its own. The plan now carries the absolute path of the npm on `PATH` (`npm.cmd` on Windows), found with Tamp.Core's `Tool.TryFromPath`. The command is still `npm ci`.
+
+  **Affected:** every build on Windows that inherits `SpfxPipelineBuild` without overriding `SpfxRestorePlan()`. Linux and macOS builds, and builds with an override, were not. **After upgrading:** nothing to do. An override that existed only to get around this can be removed.
+
+- **A missing npm is reported as a missing npm**, on every OS: the error says npm was not found on `PATH` and names `SpfxRestorePlan()` as the method to override, instead of a `Win32Exception`.
+
+### Changed
+
+- `SpfxRestorePlan()` returns an absolute path as `Executable`, where it returned `npm`. Code that calls it and compares that value needs a change. A dry run of `SpfxRestore` prints that path too, and now fails when there is no npm.
+
 ## [0.6.1] - 2026-12-08 - regex match timeouts, and node launched by its absolute path
 
 ### Security
